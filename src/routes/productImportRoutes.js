@@ -1,7 +1,9 @@
 // routes/productImportRoutes.js
 const { Router } = require("express");
+const multer = require("multer");
 const { requireStaffAuth } = require("../middleware/kindeAuth");
 const {
+  createBatchFromUpload,
   listDrafts,
   getDraft,
   approveDraftById,
@@ -12,6 +14,28 @@ const {
 } = require("../controllers/productImportController");
 
 const router = Router();
+
+// Memory storage — the buffer goes straight to Supabase Storage
+// (uploadImportDocument). The file's real format is sniffed from its bytes
+// in the controller, not trusted from the mimetype/extension here.
+const MAX_IMPORT_FILE_MB = 25;
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMPORT_FILE_MB * 1024 * 1024 },
+});
+
+// No global Express error handler in this app — turn multer errors into
+// the same JSON shape every other response here uses.
+function handleImportUpload(req, res, next) {
+  upload.single("file")(req, res, (err) => {
+    if (err instanceof multer.MulterError) {
+      const message = err.code === "LIMIT_FILE_SIZE" ? `File must be ${MAX_IMPORT_FILE_MB}MB or smaller` : "Invalid upload";
+      return res.status(400).json({ error: message });
+    }
+    if (err) return next(err);
+    next();
+  });
+}
 
 // GET /api/product-imports/summary
 router.get("/summary", requireStaffAuth, getSummary);
@@ -27,6 +51,9 @@ router.post("/drafts/:id/approve", requireStaffAuth, approveDraftById);
 
 // POST /api/product-imports/drafts/:id/reject
 router.post("/drafts/:id/reject", requireStaffAuth, rejectDraftById);
+
+// POST /api/product-imports/batches — staff-started bulk import (multipart)
+router.post("/batches", requireStaffAuth, handleImportUpload, createBatchFromUpload);
 
 // GET /api/product-imports/batches?status=&supplierId=&page=&limit=
 router.get("/batches", requireStaffAuth, listBatches);

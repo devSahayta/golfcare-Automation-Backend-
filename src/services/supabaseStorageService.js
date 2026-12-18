@@ -254,4 +254,46 @@ async function uploadNewProductImage(buffer, supplierId, mimeType) {
   return data.publicUrl;
 }
 
-module.exports = { uploadGeneratedImage, uploadReferenceImage, uploadSupplierImage, uploadNewProductImage };
+/**
+ * uploadImportDocument
+ *
+ * Stores a supplier catalog/price list uploaded from the staff dashboard's
+ * "New bulk import" form. Its public URL becomes the batch's
+ * ProductImportBatch.sourceMediaUrl — the scheduler's productImportDrain.js
+ * re-downloads the full raw file from there (same as a WhatsApp
+ * attachment's Message.mediaUrl), so nothing is lost to the text cap.
+ *
+ * @param {Buffer} buffer
+ * @param {string} supplierId - used to build a traceable object path
+ * @param {"pdf"|"xlsx"|"docx"} format
+ * @returns {Promise<string>} public HTTPS URL
+ */
+const IMPORT_DOCUMENT_TYPES = {
+  pdf: "application/pdf",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+async function uploadImportDocument(buffer, supplierId, format) {
+  const contentType = IMPORT_DOCUMENT_TYPES[format];
+  if (!contentType) throw new Error(`Unsupported import document format: ${format}`);
+  await ensureBucket();
+  const supabase = getClient();
+
+  const path = `bulk-import-documents/${supplierId}-${Date.now()}.${format}`;
+  const { error: uploadErr } = await supabase.storage
+    .from(env.supabaseStorageBucket)
+    .upload(path, buffer, { contentType, upsert: false });
+
+  if (uploadErr) {
+    throw new Error(`Supabase Storage import-document upload failed: ${uploadErr.message}`);
+  }
+
+  const { data } = supabase.storage.from(env.supabaseStorageBucket).getPublicUrl(path);
+  if (!data?.publicUrl) {
+    throw new Error("Supabase Storage import-document upload succeeded but no public URL was returned.");
+  }
+  return data.publicUrl;
+}
+
+module.exports = { uploadGeneratedImage, uploadReferenceImage, uploadSupplierImage, uploadNewProductImage, uploadImportDocument };

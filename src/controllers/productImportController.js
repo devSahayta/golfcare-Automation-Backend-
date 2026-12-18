@@ -19,6 +19,8 @@
 
 const { prisma } = require("../lib/prisma");
 const { approveAndPublish, reject } = require("../services/productDraftService");
+const { extractTextFromDocument } = require("../services/documentExtractor");
+const { uploadImportDocument } = require("../services/supabaseStorageService");
 
 const BULK_AGENT_NAME = "SUPPLIER_BULK_IMPORT";
 
@@ -181,6 +183,10 @@ function normalizeBatch(b) {
     failedCount: b.failedCount,
     needsRateCount: b.needsRateCount,
     rateRules: b.rateRules,
+    defaultBrand: b.defaultBrand || null,
+    // A WhatsApp-started batch always has its conversation; a dashboard
+    // upload (createBatchFromUpload) never does.
+    source: b.conversationId ? "WHATSAPP" : "DASHBOARD",
     extractionError: b.extractionError,
     createdAt: b.createdAt,
     completedAt: b.completedAt,
@@ -333,7 +339,162 @@ async function getSummary(req, res) {
   }
 }
 
+// --- Staff-started bulk import (dashboard upload) ---
+//
+// Same pipeline as the WhatsApp agent's start_bulk_product_import
+// (supplierAgentTools.js): this only creates the ProductImportBatch; the
+// scheduler's productImportDrain.js does extraction, catalog matching,
+// research and drafting exactly as for a WhatsApp batch. Differences:
+// staff set the margin/GST rules here (they're Golf Care's decision, not
+// the supplier's), conversationId stays null (no chat — the scheduler
+// skips the supplier's WhatsApp completion message for these), and the
+// file is stored in Supabase so the scheduler can re-read it in full.
+
+const IMPORTABLE_FORMATS = new Set(["pdf", "xlsx", "docx"]);
+const EXTRACT_FAIL_MESSAGES = {
+  pdf_has_no_extractable_text: "This PDF has no readable text (it looks like a scan or photos). Ask the supplier for the Excel or a text PDF.",
+  spreadsheet_appears_empty: "The spreadsheet's first sheet is empty.",
+  docx_appears_empty: "The Word document is empty.",
+};
+
+function parseJsonField(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanPercent(v, max) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 && n <= max ? n : null;
+}
+
+// Returns { rules } or { error }. Rules use the exact shape the scheduler's
+// resolveRate() reads: [{brand, category, marginPercent, gstPercent}].
+function validateRateRules(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { error: "Add at least one margin/GST rate." };
+  }
+  const rules = [];
+  const seen = new Set();
+  for (const r of raw) {
+    const brand = typeof r?.brand === "string" && r.brand.trim() ? r.brand.trim() : null;
+    const category = typeof r?.category === "string" && r.category.trim() ? r.category.trim() : null;
+    const marginPercent = cleanPercent(r?.marginPercent, 95);
+    const gstPercent = cleanPercent(r?.gstPercent, 28);
+    const label = [brand, category].filter(Boolean).join(" / ") || "the default rate";
+    if (marginPercent === null) return { error: `Margin for ${label} must be a number from 0 to 95.` };
+    if (gstPercent === null) return { error: `GST for ${label} must be a number from 0 to 28.` };
+    const key = `${(brand || "").toLowerCase()}|${(category || "").toLowerCase()}`;
+    if (seen.has(key)) return { error: `There are two rates for ${label}. Keep one.` };
+    seen.add(key);
+    rules.push({ brand, category, marginPercent, gstPercent });
+  }
+  return { rules };
+}
+
+// POST /api/product-imports/batches — multipart: file, supplierId,
+// rates (JSON array), defaultBrand (optional).
+async function createBatchFromUpload(req, res) {
+  try {
+    const { supplierId } = req.body;
+    if (!req.file) return res.status(400).json({ error: "Attach the supplier's catalog or price list." });
+    if (!supplierId) return res.status(400).json({ error: "Choose a supplier." });
+
+    const supplier = await prisma.supplier.findUnique({ where: { id: supplierId } });
+    if (!supplier || !supplier.isActive) return res.status(404).json({ error: "Supplier not found or inactive." });
+    if (!supplier.brands || supplier.brands.length === 0) {
+      return res.status(400).json({
+        error: `${supplier.name} has no brands assigned yet. Every imported product is checked against the supplier's brands, so assign them on the Suppliers page first.`,
+      });
+    }
+
+    const rates = parseJsonField(req.body.rates, null);
+    if (rates === undefined) return res.status(400).json({ error: "Rates couldn't be read." });
+    const { rules, error: rateError } = validateRateRules(rates);
+    if (rateError) return res.status(400).json({ error: rateError });
+
+    const defaultBrand = typeof req.body.defaultBrand === "string" && req.body.defaultBrand.trim()
+      ? req.body.defaultBrand.trim()
+      : null;
+    if (defaultBrand && !supplier.brands.includes(defaultBrand)) {
+      return res.status(400).json({ error: `${defaultBrand} isn't one of ${supplier.name}'s brands.` });
+    }
+
+    const extracted = await extractTextFromDocument(req.file.buffer);
+    if (!extracted.ok) {
+      return res.status(400).json({
+        error: EXTRACT_FAIL_MESSAGES[extracted.reason] || "This file couldn't be read. Upload a PDF, Excel (.xlsx) or Word (.docx) file.",
+      });
+    }
+    if (!IMPORTABLE_FORMATS.has(extracted.format)) {
+      return res.status(400).json({
+        error: extracted.format === "pptx"
+          ? "PowerPoint files can't be bulk-imported yet. Save it as a PDF and upload that."
+          : "Upload a PDF, Excel (.xlsx) or Word (.docx) file. For a CSV, open it in Excel and save as .xlsx.",
+      });
+    }
+
+    // Same in-flight guard as the WhatsApp path: the same document for the
+    // same supplier while its earlier batch is still running would just
+    // double the work and cost. A finished batch never blocks — re-imports
+    // only add what's missing (the drain skips live and pending products).
+    const inFlight = await prisma.productImportBatch.findFirst({
+      where: { supplierId, rawDocumentText: extracted.text, status: { not: "DONE" } },
+      orderBy: { createdAt: "desc" },
+    });
+    if (inFlight) {
+      return res.status(409).json({
+        error: "This same file is already being imported for this supplier. Wait for that import to finish.",
+        batchId: inFlight.id,
+      });
+    }
+
+    const sourceMediaUrl = await uploadImportDocument(req.file.buffer, supplierId, extracted.format);
+    const batch = await prisma.productImportBatch.create({
+      data: {
+        supplierId,
+        conversationId: null,
+        rateRules: rules,
+        defaultBrand,
+        rawDocumentText: extracted.text,
+        sourceMediaUrl,
+        status: "PENDING_EXTRACTION",
+      },
+      include: { Supplier: { select: { id: true, name: true } } },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        actorType: "STAFF",
+        actorId: req.staffUser?.id || null,
+        action: "BULK_IMPORT_STARTED",
+        entityType: "ProductImportBatch",
+        entityId: batch.id,
+        afterState: {
+          supplierId,
+          supplierName: supplier.name,
+          fileName: req.file.originalname,
+          format: extracted.format,
+          rateRules: rules,
+          defaultBrand,
+        },
+        source: "product_imports_dashboard",
+      },
+    });
+
+    res.status(201).json({ data: { ...normalizeBatch(batch), cost: { costUsd: 0, costInr: 0 } } });
+  } catch (err) {
+    console.error("createBatchFromUpload error:", err);
+    res.status(500).json({ error: "Couldn't start the import. Try again." });
+  }
+}
+
 module.exports = {
+  createBatchFromUpload,
   listDrafts,
   getDraft,
   approveDraftById,
