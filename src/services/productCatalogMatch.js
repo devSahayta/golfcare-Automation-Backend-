@@ -34,8 +34,12 @@ async function findExistingPendingDraft(supplierId, title) {
     select: { approvalToken: true, rawPayload: true },
   });
   return (
-    pending.find(
-      (d) => (d.rawPayload?.title || "").trim().toLowerCase() === normalizedTitle,
+    // rawPayload.originalTitle: the supplier's own wording, kept when a
+    // draft's title is tidied after creation — the supplier still says it.
+    pending.find((d) =>
+      [d.rawPayload?.title, d.rawPayload?.originalTitle].some(
+        (t) => typeof t === "string" && t.trim().toLowerCase() === normalizedTitle,
+      ),
     ) || null
   );
 }
