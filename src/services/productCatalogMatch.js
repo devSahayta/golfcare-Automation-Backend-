@@ -125,6 +125,77 @@ function modelWords(titleTokens, stats, extraBrandWords) {
   });
 }
 
+// --- "Clearly a different product" rules ---
+// (mirrors golfcare-Automation-Schedular-'s lib/productCatalogMatch.js —
+// keep in sync)
+//
+// Confirmed live on the Trinity Golf import (Dec 2026), where title overlap
+// alone matched:
+//   - across brands: Original Penguin "Heritage Stripe Polo" → Ben Hogan
+//     "Fine Line Stripe Polo"; Ben Hogan "Feeder Stripe 1/4 Zip" → a Greg
+//     Norman polo (marked it in stock for the wrong supplier);
+//   - different models: Iomic Sticky 1.8 / 2.3 → the Sticky 3.5 draft;
+//     PXG6 hybrid → PXG9 hybrid;
+//   - a replacement shaft → the full driver ("... [SHAFT ONLY]");
+//   - a men's glove → the Junior glove.
+// Each rule below only ever turns a match into "no match": the cost is an
+// occasional duplicate draft for staff to reject, never a lost product or
+// a stock update on the wrong product.
+
+// Vendors that aren't a real brand (a product filed under the shop's own
+// name) — no brand opinion either way.
+const PLACEHOLDER_BRANDS = new Set(["", "mystore", "assorted"]);
+function compactBrand(s) {
+  const c = String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]/g, "");
+  return c.endsWith("golf") && c.length > 4 ? c.slice(0, -4) : c;
+}
+function brandConflicts(brand, otherBrand) {
+  const a = compactBrand(brand);
+  const b = compactBrand(otherBrand);
+  if (PLACEHOLDER_BRANDS.has(a) || PLACEHOLDER_BRANDS.has(b)) return false;
+  return a !== b;
+}
+
+// Tokens carrying a digit — model numbers and specs: "1.8", "pxg6",
+// "qi10", "tm26", "10.5". Two titles conflict when both have some and
+// neither set contains the other ("Sticky 2.3" vs "Sticky 3.5"). One side
+// having none is no opinion ("TM19 Select Plus Stand Bag" vs the store's
+// "Select Plus Stand Bag").
+function modelNumbers(title) {
+  return new Set(String(title || "").toLowerCase().match(/[a-z]*\d+(?:[.,]\d+)*[a-z]*/g) || []);
+}
+function isSubset(a, b) {
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+function modelNumbersConflict(titleA, titleB) {
+  const a = modelNumbers(titleA);
+  const b = modelNumbers(titleB);
+  if (a.size === 0 || b.size === 0) return false;
+  return !isSubset(a, b) && !isSubset(b, a);
+}
+
+// A word that changes what the product is when only one title has it.
+const ONE_SIDED_WORDS = [
+  ["shaft"],
+  ["junior", "juniors", "jr", "kids", "youth"],
+  ["women", "womens", "ladies", "lady", "wmns"],
+];
+function oneSidedWordConflict(tokensA, tokensB) {
+  return ONE_SIDED_WORDS.some((group) => {
+    const inA = group.some((w) => tokensA.has(w));
+    const inB = group.some((w) => tokensB.has(w));
+    return inA !== inB;
+  });
+}
+
+function titlesClearlyDiffer(titleA, titleB) {
+  return (
+    modelNumbersConflict(titleA, titleB) ||
+    oneSidedWordConflict(new Set(tokenize(titleA)), new Set(tokenize(titleB)))
+  );
+}
+
 async function findExistingCatalogMatch({ title, sku, variantOptions, brand }) {
   // status: "active" only — handleProductDelete (shopifyWebhookController.js)
   // soft-deletes: a product removed on Shopify gets status flipped to
@@ -170,6 +241,10 @@ async function findExistingCatalogMatch({ title, sku, variantOptions, brand }) {
   // similar scores — same "don't guess" reasoning as the chat's own
   // matchSupplierProduct heuristic.
   if (scored.length > 1 && scored[1].score >= scored[0].score - 0.15) return null;
+  // Applied AFTER the tie check, to the winner only: these rules may turn a
+  // match into "no match", never promote a runner-up into one.
+  if (brand && brandConflicts(brand, scored[0].product.vendor)) return null;
+  if (titlesClearlyDiffer(title, scored[0].product.title)) return null;
 
   const product = scored[0].product;
   if (product.Variant.length === 0) return null;
