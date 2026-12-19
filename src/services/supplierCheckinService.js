@@ -12,6 +12,7 @@ const { env } = require("../config/env");
 const {
   setAvailability,
   bulkSetAvailabilityDbOnly,
+  ttlHoursForSupplier,
 } = require("./availabilityService");
 const {
   updateVariantPrice,
@@ -71,6 +72,7 @@ async function applyConfirmation({
       source: "SUPPLIER_CONFIRMED",
       changedBy: supplier.id,
       leadTimeDays: leadTimeDays ?? null,
+      ttlHours: ttlHoursForSupplier(supplier),
       // Only the check-in portal's per-item confirm ever passes this
       // (see supplierPortalController.js's confirmItem) — every other
       // caller (chat tools, bulk confirm) leaves it undefined and gets
@@ -257,6 +259,7 @@ async function confirmAllPendingItems({ supplier, status, leadTimeDays }) {
           source: "SUPPLIER_CONFIRMED",
           changedBy: supplier.id,
           leadTimeDays: leadTimeDays ?? null,
+          ttlHours: ttlHoursForSupplier(supplier),
         }),
     ),
     // Bulk, not one setAvailability() transaction per item — confirmed
@@ -277,6 +280,7 @@ async function confirmAllPendingItems({ supplier, status, leadTimeDays }) {
       source: "SUPPLIER_CONFIRMED",
       changedBy: supplier.id,
       leadTimeDays: leadTimeDays ?? null,
+      ttlHours: ttlHoursForSupplier(supplier),
     }),
   ]);
 

@@ -395,4 +395,17 @@ async function bulkSetAvailabilityDbOnly({
   return targets.length;
 }
 
-module.exports = { setAvailability, bulkSetAvailabilityDbOnly };
+/**
+ * TTL to pass to setAvailability/bulkSetAvailabilityDbOnly for a
+ * confirmation from this supplier: their own Supplier.stockConfirmationDays
+ * when staff set one on the Suppliers screen, else undefined (the global
+ * default, env AVAILABILITY_TTL_HOURS, applies).
+ * @param {{stockConfirmationDays?: number|null}|null|undefined} supplier
+ * @returns {number|undefined}
+ */
+function ttlHoursForSupplier(supplier) {
+  const days = supplier?.stockConfirmationDays;
+  return Number.isInteger(days) && days > 0 ? days * 24 : undefined;
+}
+
+module.exports = { setAvailability, bulkSetAvailabilityDbOnly, ttlHoursForSupplier };

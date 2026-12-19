@@ -537,6 +537,16 @@ model Supplier {
   isActive         Boolean           @default(true)
   reliabilityScore Int               @default(100)
   avgResponseMins  Int?
+  // Per-supplier switches for the scheduler's stock check-in WhatsApp
+  // messages (supplierCheckDispatch.js). All default on; staff turn one
+  // off from the Suppliers screen when a supplier shouldn't be messaged
+  // for a while, without deactivating the supplier itself.
+  sendScheduledCheckins Boolean        @default(true) // daily/weekly check-in
+  sendStaleDigest       Boolean        @default(true) // catch-up for expired items (weekly suppliers)
+  sendCheckinReminders  Boolean        @default(true) // reminder when a check-in gets no reply
+  // How long this supplier's stock confirmation stays valid, in days.
+  // null = the global default (env AVAILABILITY_TTL_HOURS).
+  stockConfirmationDays Int?
   // Auth for the public supplier stock-check portal page — the token
   // itself is the auth, same posture as ProductDraft.approvalToken, but
   // long-lived (not single-use) since a supplier revisits this every

@@ -8,6 +8,38 @@ const crypto = require("crypto");
 const { prisma } = require("../lib/prisma");
 const { backfillSupplierProductsByBrand } = require("../services/supplierProductBackfill");
 const { validateBrandAssignment, cleanupUnlinkedBrandProducts } = require("../services/supplierBrandRules");
+const { env } = require("../config/env");
+
+const MESSAGE_SWITCHES = ["sendScheduledCheckins", "sendStaleDigest", "sendCheckinReminders"];
+const MAX_STOCK_CONFIRMATION_DAYS = 90;
+
+// Check-in message switches + stock confirmation days from a create/update
+// body. Only fields actually present are returned, so a PATCH that omits
+// them leaves the stored values alone. stockConfirmationDays: null/""
+// means "use the global default".
+function readCheckinSettings(body) {
+  const data = {};
+  for (const key of MESSAGE_SWITCHES) {
+    if (body[key] === undefined) continue;
+    if (typeof body[key] !== "boolean") return { error: `${key} must be true or false` };
+    data[key] = body[key];
+  }
+  if (body.stockConfirmationDays !== undefined) {
+    const raw = body.stockConfirmationDays;
+    if (raw === null || raw === "") {
+      data.stockConfirmationDays = null;
+    } else {
+      const days = Number(raw);
+      if (!Number.isInteger(days) || days < 1 || days > MAX_STOCK_CONFIRMATION_DAYS) {
+        return { error: `stockConfirmationDays must be a whole number from 1 to ${MAX_STOCK_CONFIRMATION_DAYS}, or empty for the default` };
+      }
+      data.stockConfirmationDays = days;
+    }
+  }
+  return { data };
+}
+
+const defaultStockConfirmationDays = () => Math.round((env.availabilityTtlHours / 24) * 10) / 10;
 
 function generatePortalToken() {
   return crypto.randomBytes(24).toString("hex");
@@ -47,6 +79,9 @@ async function listSuppliers(req, res) {
           categories: true,
           checkCadence: true,
           isActive: true,
+          sendScheduledCheckins: true,
+          sendStaleDigest: true,
+          sendCheckinReminders: true,
           reliabilityScore: true,
           avgResponseMins: true,
           _count: { select: { SupplierProduct: true } },
@@ -83,7 +118,7 @@ async function getSupplierById(req, res) {
       return res.status(404).json({ error: "Supplier not found" });
     }
 
-    res.json({ supplier });
+    res.json({ supplier, defaultStockConfirmationDays: defaultStockConfirmationDays() });
   } catch (err) {
     console.error("getSupplierById error:", err);
     res.status(500).json({ error: "Failed to fetch supplier" });
@@ -130,6 +165,8 @@ async function createSupplier(req, res) {
   if (!name || !waPhone || !checkCadence) {
     return res.status(400).json({ error: "name, waPhone, and checkCadence are required" });
   }
+  const checkinSettings = readCheckinSettings(req.body);
+  if (checkinSettings.error) return res.status(400).json({ error: checkinSettings.error });
 
   const cleanBrands = cleanBrandsInput(brands);
 
@@ -152,6 +189,7 @@ async function createSupplier(req, res) {
         checkDayOfWeek: checkDayOfWeek ?? null,
         checkHour: checkHour ?? 10,
         isActive: isActive ?? true,
+        ...checkinSettings.data,
         // Generated up front so the stock-check portal link exists
         // immediately — no extra staff step before it can be shared.
         portalToken: generatePortalToken(),
@@ -171,7 +209,7 @@ async function createSupplier(req, res) {
         action: "SUPPLIER_CREATED",
         entityType: "Supplier",
         entityId: supplier.id,
-        afterState: { name, waPhone, brands: cleanBrands },
+        afterState: { name, waPhone, brands: cleanBrands, ...checkinSettings.data },
         source: "suppliers_dashboard",
       },
     });
@@ -195,7 +233,10 @@ async function updateSupplier(req, res) {
     const existing = await prisma.supplier.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ error: "Supplier not found" });
 
-    const data = {};
+    const checkinSettings = readCheckinSettings(req.body);
+    if (checkinSettings.error) return res.status(400).json({ error: checkinSettings.error });
+
+    const data = { ...checkinSettings.data };
     if (name !== undefined) data.name = name;
     if (contactName !== undefined) data.contactName = contactName || null;
     if (waPhone !== undefined) data.waPhone = waPhone;
@@ -241,8 +282,16 @@ async function updateSupplier(req, res) {
         action: "SUPPLIER_UPDATED",
         entityType: "Supplier",
         entityId: id,
-        beforeState: { brands: existing.brands, isActive: existing.isActive },
-        afterState: { brands: supplier.brands, isActive: supplier.isActive },
+        beforeState: {
+          brands: existing.brands,
+          isActive: existing.isActive,
+          ...Object.fromEntries(Object.keys(checkinSettings.data).map((k) => [k, existing[k]])),
+        },
+        afterState: {
+          brands: supplier.brands,
+          isActive: supplier.isActive,
+          ...Object.fromEntries(Object.keys(checkinSettings.data).map((k) => [k, supplier[k]])),
+        },
         source: "suppliers_dashboard",
       },
     });
