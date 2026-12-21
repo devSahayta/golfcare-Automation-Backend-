@@ -33,6 +33,7 @@
 const { runToolLoop } = require("../agentEngine/toolLoop");
 const { computeCost } = require("../agentEngine/modelPricing");
 const { rehostImage } = require("../rehostImage");
+const { stripResearchNotes } = require("../stripResearchNotes");
 
 const RESEARCH_MODEL = process.env.PRODUCT_RESEARCH_MODEL || "claude-haiku-5-5";
 
@@ -41,7 +42,7 @@ const RESEARCH_SYSTEM_PROMPT = `You are a focused product-research assistant for
 Respond with ONLY a JSON object, no other text, no markdown code fences:
 {"specs": "...", "imageUrl": "..." or null, "sourceNotes": "..."}
 
-- specs: 2-4 sentences of prose (materials, construction, features, condition) — never restate the brand, SKU, or size, those aren't needed here.
+- specs: 2-4 sentences of prose (materials, construction, features, condition) — never restate the brand, SKU, or size, those aren't needed here. Write it for a shopper reading the product page: state facts directly. Never mention listings, retailers, sources, a catalog, or what you couldn't find or confirm. Leave out any detail you're unsure of, that sources disagree on, or that belongs to a different or merely related model (put such remarks in sourceNotes instead).
 - imageUrl: a real, direct image URL you found via web_fetch (an og:image meta tag or a product image src) — never a product PAGE url, never a guessed or constructed url. Use null if you can't confirm a real one.
 - sourceNotes: one short sentence citing where this came from.
 
@@ -92,7 +93,7 @@ async function researchProductSpecs({ title, brand }) {
 
   const parsed = parseResearchResponse(finalText);
   return {
-    specs: parsed.specs || null,
+    specs: stripResearchNotes(parsed.specs),
     // Our own copy, not the retailer's URL — Shopify can't download from
     // sites that block non-browser requests (see rehostImage.js).
     imageUrl: await rehostImage(parsed.imageUrl),
