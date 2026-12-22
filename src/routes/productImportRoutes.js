@@ -11,6 +11,10 @@ const {
   listBatches,
   getBatch,
   getSummary,
+  createBulkApproval,
+  getCurrentBulkApproval,
+  cancelBulkApproval,
+  dismissBulkApproval,
 } = require("../controllers/productImportController");
 
 const router = Router();
@@ -51,6 +55,17 @@ router.post("/drafts/:id/approve", requireStaffAuth, approveDraftById);
 
 // POST /api/product-imports/drafts/:id/reject
 router.post("/drafts/:id/reject", requireStaffAuth, rejectDraftById);
+
+// Bulk approval — the backend only records the run; the scheduler does the
+// publishing (see controllers/productImportController.js).
+// POST /api/product-imports/bulk-approvals  { scope: "ALL", imageFilter? } | { scope: "SELECTED", draftIds }
+router.post("/bulk-approvals", requireStaffAuth, createBulkApproval);
+// GET /api/product-imports/bulk-approvals/current
+router.get("/bulk-approvals/current", requireStaffAuth, getCurrentBulkApproval);
+// POST /api/product-imports/bulk-approvals/:id/cancel
+router.post("/bulk-approvals/:id/cancel", requireStaffAuth, cancelBulkApproval);
+// POST /api/product-imports/bulk-approvals/:id/dismiss
+router.post("/bulk-approvals/:id/dismiss", requireStaffAuth, dismissBulkApproval);
 
 // POST /api/product-imports/batches — staff-started bulk import (multipart)
 router.post("/batches", requireStaffAuth, handleImportUpload, createBatchFromUpload);

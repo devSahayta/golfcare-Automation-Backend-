@@ -493,6 +493,171 @@ async function createBatchFromUpload(req, res) {
   }
 }
 
+/* ─── Bulk approval (runs in the scheduler) ─────────────────────────────── */
+//
+// Approving hundreds of drafts takes far longer than a Vercel request is
+// allowed to run, and used to be a loop in the browser tab that stopped
+// the moment the tab closed. Now the backend only records WHICH drafts to
+// approve (a ProductBulkApproval row) and the scheduler's
+// jobs/productBulkApprovalDrain.js works through them, writing progress
+// back to that row — so the dashboard can show it after a reload, or on
+// another device.
+
+const ACTIVE_BULK_STATUSES = ["QUEUED", "RUNNING"];
+const MAX_SELECTED_IDS = 5000;
+
+function normalizeBulkApproval(j) {
+  return {
+    id: j.id,
+    status: j.status,
+    scope: j.scope,
+    imageFilter: j.imageFilter,
+    requestedBy: j.requestedBy,
+    totalCount: j.totalCount,
+    processedCount: j.processedCount,
+    approvedCount: j.approvedCount,
+    skippedCount: j.skippedCount,
+    failedCount: j.failedCount,
+    failures: Array.isArray(j.failures) ? j.failures : [],
+    cancelRequested: j.cancelRequested,
+    lastError: j.lastError,
+    startedAt: j.startedAt,
+    finishedAt: j.finishedAt,
+    createdAt: j.createdAt,
+  };
+}
+
+// POST /api/product-imports/bulk-approvals
+// body: { scope: "ALL", imageFilter? } | { scope: "SELECTED", draftIds: [...] }
+async function createBulkApproval(req, res) {
+  try {
+    const { scope, imageFilter, draftIds } = req.body || {};
+    if (!["ALL", "SELECTED"].includes(scope)) {
+      return res.status(400).json({ error: 'scope must be "ALL" or "SELECTED"' });
+    }
+    if (imageFilter && !IMAGE_FILTERS[imageFilter]) {
+      return res.status(400).json({ error: "Unknown imageFilter" });
+    }
+    if (scope === "SELECTED" && (!Array.isArray(draftIds) || draftIds.length === 0)) {
+      return res.status(400).json({ error: "draftIds is required for SELECTED" });
+    }
+    if (scope === "SELECTED" && draftIds.length > MAX_SELECTED_IDS) {
+      return res.status(400).json({ error: `At most ${MAX_SELECTED_IDS} drafts per run` });
+    }
+
+    const active = await prisma.productBulkApproval.findFirst({
+      where: { status: { in: ACTIVE_BULK_STATUSES } },
+    });
+    if (active) {
+      return res.status(409).json({
+        error: "A bulk approval is already running. Wait for it to finish or cancel it first.",
+        data: normalizeBulkApproval(active),
+      });
+    }
+
+    // Snapshot the targets now, oldest first: "approve all" means the
+    // drafts pending at the moment staff clicked, not ones that arrive later.
+    const where = { approvalStatus: "PENDING" };
+    if (scope === "SELECTED") where.id = { in: [...new Set(draftIds.map(String))] };
+    const rows = await prisma.productDraft.findMany({
+      where,
+      orderBy: { createdAt: "asc" },
+      select: { id: true, rawPayload: true },
+    });
+    const filterFn = scope === "ALL" ? IMAGE_FILTERS[imageFilter] : null;
+    const ids = rows.filter((d) => !filterFn || filterFn(d.rawPayload || {})).map((d) => d.id);
+    if (ids.length === 0) {
+      return res.status(400).json({ error: "No pending drafts to approve." });
+    }
+
+    const job = await prisma.productBulkApproval.create({
+      data: {
+        scope,
+        imageFilter: scope === "ALL" ? imageFilter || null : null,
+        requestedBy: req.staffUser.email,
+        draftIds: ids,
+        totalCount: ids.length,
+      },
+    });
+    await prisma.auditLog.create({
+      data: {
+        actorType: "STAFF",
+        action: "PRODUCT_BULK_APPROVAL_STARTED",
+        entityType: "ProductBulkApproval",
+        entityId: job.id,
+        afterState: { scope, imageFilter: job.imageFilter, totalCount: ids.length },
+        source: "dashboard",
+      },
+    }).catch((err) => console.error("bulk approval audit log failed:", err.message));
+
+    res.status(201).json({ data: normalizeBulkApproval(job) });
+  } catch (err) {
+    console.error("createBulkApproval error:", err);
+    res.status(500).json({ error: "Couldn't start the bulk approval. Try again." });
+  }
+}
+
+// GET /api/product-imports/bulk-approvals/current
+// The run still going, else the latest finished one nobody has dismissed
+// yet (so its summary survives a reload). data: null when there's neither.
+async function getCurrentBulkApproval(req, res) {
+  try {
+    const job =
+      (await prisma.productBulkApproval.findFirst({
+        where: { status: { in: ACTIVE_BULK_STATUSES } },
+        orderBy: { createdAt: "desc" },
+      })) ||
+      (await prisma.productBulkApproval.findFirst({
+        where: { dismissedAt: null },
+        orderBy: { createdAt: "desc" },
+      }));
+    res.json({ data: job ? normalizeBulkApproval(job) : null });
+  } catch (err) {
+    console.error("getCurrentBulkApproval error:", err.message);
+    res.status(500).json({ error: "Failed to load bulk approval" });
+  }
+}
+
+// POST /api/product-imports/bulk-approvals/:id/cancel
+// Stops after the draft currently being published; already-approved ones stay live.
+async function cancelBulkApproval(req, res) {
+  try {
+    const job = await prisma.productBulkApproval.findUnique({ where: { id: req.params.id } });
+    if (!job) return res.status(404).json({ error: "not_found" });
+    if (!ACTIVE_BULK_STATUSES.includes(job.status)) {
+      return res.status(409).json({ error: "This run has already finished." });
+    }
+    // A QUEUED run hasn't touched anything yet — cancel it outright.
+    const updated =
+      job.status === "QUEUED"
+        ? await prisma.productBulkApproval.update({
+            where: { id: job.id },
+            data: { status: "CANCELLED", cancelRequested: true, finishedAt: new Date() },
+          })
+        : await prisma.productBulkApproval.update({ where: { id: job.id }, data: { cancelRequested: true } });
+    res.json({ data: normalizeBulkApproval(updated) });
+  } catch (err) {
+    console.error("cancelBulkApproval error:", err.message);
+    res.status(500).json({ error: "Couldn't cancel. Try again." });
+  }
+}
+
+// POST /api/product-imports/bulk-approvals/:id/dismiss — hide a finished run's summary
+async function dismissBulkApproval(req, res) {
+  try {
+    const job = await prisma.productBulkApproval.findUnique({ where: { id: req.params.id } });
+    if (!job) return res.status(404).json({ error: "not_found" });
+    if (ACTIVE_BULK_STATUSES.includes(job.status)) {
+      return res.status(409).json({ error: "This run is still going." });
+    }
+    await prisma.productBulkApproval.update({ where: { id: job.id }, data: { dismissedAt: new Date() } });
+    res.json({ data: null });
+  } catch (err) {
+    console.error("dismissBulkApproval error:", err.message);
+    res.status(500).json({ error: "Couldn't dismiss. Try again." });
+  }
+}
+
 module.exports = {
   createBatchFromUpload,
   listDrafts,
@@ -502,4 +667,8 @@ module.exports = {
   listBatches,
   getBatch,
   getSummary,
+  createBulkApproval,
+  getCurrentBulkApproval,
+  cancelBulkApproval,
+  dismissBulkApproval,
 };
