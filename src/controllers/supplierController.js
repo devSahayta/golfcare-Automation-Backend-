@@ -36,6 +36,12 @@ function readCheckinSettings(body) {
       data.stockConfirmationDays = days;
     }
   }
+  // Placeholder (not a real supplier): products linked only to placeholder
+  // suppliers show as "no real supplier" on the Products page.
+  if (body.isPlaceholder !== undefined) {
+    if (typeof body.isPlaceholder !== "boolean") return { error: "isPlaceholder must be true or false" };
+    data.isPlaceholder = body.isPlaceholder;
+  }
   return { data };
 }
 
@@ -79,6 +85,7 @@ async function listSuppliers(req, res) {
           categories: true,
           checkCadence: true,
           isActive: true,
+          isPlaceholder: true,
           sendScheduledCheckins: true,
           sendStaleDigest: true,
           sendCheckinReminders: true,

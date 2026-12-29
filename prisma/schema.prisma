@@ -405,6 +405,12 @@ model Product {
   upsellPath        String[]               @default([])
   embedding         Unsupported("vector")?
   syncedAt          DateTime               @db.Timestamptz(6)
+  // When the product was created in Shopify (products/create's created_at).
+  // Lets the Products page filter by how recently a product was added.
+  shopifyCreatedAt  DateTime?              @db.Timestamptz(6)
+  // Shopify stock summed over the product's tracked variants (single location).
+  // null = Shopify doesn't track stock for any of its variants.
+  totalInventory    Int?
   AvailabilityState AvailabilityState[]
   SupplierProduct   SupplierProduct[]
   Variant           Variant[]
@@ -417,6 +423,8 @@ SupersededBy       Product?   @relation("ProductSupersession", fields: [supersed
 SupersededProducts Product[]  @relation("ProductSupersession")
 
   @@index([embedding], map: "idx_product_embedding")
+  @@index([totalInventory], map: "idx_product_total_inventory")
+  @@index([shopifyCreatedAt], map: "idx_product_shopify_created_at")
   @@index([shopifyProductId], map: "idx_product_shopify_id")
 }
 
@@ -526,6 +534,10 @@ model StaffUser {
 model Supplier {
   id               String            @id @default(dbgenerated("(gen_random_uuid())::text"))
   name             String
+  // Not a real supplier (test/placeholder record, e.g. the original catalog's
+  // stand-in suppliers). Products linked only to placeholder suppliers count
+  // as having "no real supplier" on the Products page.
+  isPlaceholder Boolean @default(false)
   contactName      String?
   waPhone          String            @unique
   email            String?
@@ -847,6 +859,12 @@ model Variant {
   price             Decimal            @db.Decimal
   compareAtPrice    Decimal?           @db.Decimal
   optionValues      Json
+  // Shopify stock, kept in step by products/create|update + inventory_levels/update
+  // webhooks and the nightly reconciliation. inventoryTracked=false: Shopify
+  // doesn't track this variant's stock (inventoryQuantity is then null).
+  inventoryItemId   String?
+  inventoryQuantity Int?
+  inventoryTracked  Boolean?
   AvailabilityState AvailabilityState?
   SupplierProduct   SupplierProduct[]
   Product           Product            @relation(fields: [productId], references: [id], onDelete: Cascade, onUpdate: NoAction)
@@ -859,6 +877,7 @@ model Variant {
   receivedAt DateTime? @db.Timestamptz(6)
 Offer      Offer[]
 
+  @@index([inventoryItemId], map: "idx_variant_inventory_item")
   @@index([productId], map: "idx_variant_product")
 }
 

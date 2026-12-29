@@ -6,11 +6,11 @@
 //   - Upserts on those unique fields are naturally idempotent: a re-delivered
 //     webhook just re-writes the same row, so there's no separate webhook-
 //     event log table needed (there isn't one in the schema).
-//   - Variant has no stock-quantity field — availability is a separate,
-//     explicitly-confirmed concept (AvailabilityState: source is
-//     SUPPLIER_CONFIRMED / MANUAL_OWNER / AGENT_INFERRED). So
-//     inventory_levels/update does NOT write inventory numbers anywhere
-//     yet — see handleInventoryLevelUpdate below.
+//   - Shopify stock is mirrored onto Variant.inventoryQuantity /
+//     Product.totalInventory (services/productInventorySync.js) for the
+//     Products page. That is separate from availability, which stays an
+//     explicitly-confirmed concept (AvailabilityState: SUPPLIER_CONFIRMED /
+//     MANUAL_OWNER / AGENT_INFERRED) — stock numbers never write it.
 //
 // IMPORTANT — serverless constraint: every handler awaits ALL its database
 // work BEFORE calling res.send(). On Vercel, a function can be frozen or
@@ -23,6 +23,11 @@
 // don't reintroduce it here.
 
 const { prisma } = require("../lib/prisma");
+const {
+  variantInventoryFields,
+  recomputeProductInventory,
+  applyInventoryLevel,
+} = require("../services/productInventorySync");
 const {
   maybeSendMembershipInvite,
 } = require("../services/membershipInviteService");
@@ -148,6 +153,7 @@ async function handleProductUpsert(req, res) {
         priceMax,
         status: product.status,
         syncedAt: new Date(),
+        ...(product.created_at ? { shopifyCreatedAt: new Date(product.created_at) } : {}),
         ...classifyNewProduct(product.product_type || null),
       },
       update: {
@@ -167,6 +173,7 @@ async function handleProductUpsert(req, res) {
         priceMax,
         status: product.status,
         syncedAt: new Date(),
+        ...(product.created_at ? { shopifyCreatedAt: new Date(product.created_at) } : {}),
       },
     });
 
@@ -187,6 +194,7 @@ async function handleProductUpsert(req, res) {
             option2: v.option2 || null,
             option3: v.option3 || null,
           },
+          ...variantInventoryFields(v),
         },
         update: {
           sku: v.sku || null,
@@ -200,9 +208,11 @@ async function handleProductUpsert(req, res) {
             option2: v.option2 || null,
             option3: v.option3 || null,
           },
+          ...variantInventoryFields(v),
         },
       });
     }
+    await recomputeProductInventory(savedProduct.id);
 
     res.status(200).send("ok");
   } catch (err) {
@@ -276,12 +286,20 @@ async function handleProductDelete(req, res) {
 }
 
 /* ─── inventory_levels/update ───────────────────────────────────────────── */
+// Mirrors the new stock onto the matching variant(s) and the product total.
+// The store has one location, so "available" is the item's whole stock.
 async function handleInventoryLevelUpdate(req, res) {
   const { inventory_item_id, available } = req.body;
-  console.log(
-    `[shopify webhook] inventory_levels/update received — inventory_item_id=${inventory_item_id}, available=${available}. Not yet persisted (see comment in shopifyWebhookController.js).`,
-  );
-  res.status(200).send("ok");
+  try {
+    const { updated } = await applyInventoryLevel({ inventory_item_id, available });
+    if (!updated) {
+      console.log(`[shopify webhook] inventory_levels/update — no local variant for inventory_item_id=${inventory_item_id} (available=${available})`);
+    }
+    res.status(200).send("ok");
+  } catch (err) {
+    console.error("handleInventoryLevelUpdate error:", err);
+    res.status(500).send("error");
+  }
 }
 
 /* ─── shared: resolve-or-create a Customer from a Shopify "customer" blob ── */
