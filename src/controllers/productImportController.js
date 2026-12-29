@@ -307,6 +307,65 @@ async function getBatch(req, res) {
   }
 }
 
+// POST /api/product-imports/batches/:id/retry-failed
+// Puts a batch's FAILED items back in the queue (e.g. after the Anthropic
+// credit ran out mid-import). The scheduler's drain loop only picks up
+// PENDING items of PROCESSING batches, so the batch goes back to
+// PROCESSING and its processed/failed counters drop by the number
+// requeued — when those items finish, the normal completion path marks it
+// DONE again (and sends the digest email again).
+// Safe to repeat: a failed item never got a draft (the item is only
+// marked DRAFTED after its Shopify draft is saved), and items that failed
+// AFTER creating a Shopify product are still caught by the drain's
+// pending-draft / catalog match before anything new is created.
+async function retryFailedItems(req, res) {
+  try {
+    const batch = await prisma.productImportBatch.findUnique({ where: { id: req.params.id } });
+    if (!batch) return res.status(404).json({ error: "Batch not found" });
+    if (batch.status === "PENDING_EXTRACTION") {
+      return res.status(409).json({ error: "This batch hasn't been read yet, nothing to retry." });
+    }
+
+    const requeued = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.productImportItem.updateMany({
+        where: { batchId: batch.id, status: "FAILED" },
+        data: { status: "PENDING", errorMessage: null, processedAt: null },
+      });
+      if (count === 0) return 0;
+      const fresh = await tx.productImportBatch.findUnique({ where: { id: batch.id } });
+      await tx.productImportBatch.update({
+        where: { id: batch.id },
+        data: {
+          status: "PROCESSING",
+          completedAt: null,
+          processedItems: Math.max(0, fresh.processedItems - count),
+          failedCount: Math.max(0, fresh.failedCount - count),
+        },
+      });
+      return count;
+    });
+
+    if (requeued === 0) return res.status(409).json({ error: "No failed items to retry." });
+
+    await prisma.auditLog.create({
+      data: {
+        actorType: "STAFF",
+        actorId: req.staffUser?.id || null,
+        action: "PRODUCT_IMPORT_FAILED_RETRIED",
+        entityType: "ProductImportBatch",
+        entityId: batch.id,
+        afterState: { requeued, by: req.staffUser?.email || null },
+        source: "dashboard",
+      },
+    }).catch((err) => console.error("retry failed audit log failed:", err.message));
+
+    res.json({ data: { requeued } });
+  } catch (err) {
+    console.error("retryFailedItems error:", err);
+    res.status(500).json({ error: "Couldn't retry the failed items. Try again." });
+  }
+}
+
 // GET /api/product-imports/summary — overview stat cards.
 async function getSummary(req, res) {
   try {
@@ -666,6 +725,7 @@ module.exports = {
   rejectDraftById,
   listBatches,
   getBatch,
+  retryFailedItems,
   getSummary,
   createBulkApproval,
   getCurrentBulkApproval,

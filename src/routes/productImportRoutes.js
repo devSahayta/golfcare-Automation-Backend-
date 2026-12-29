@@ -10,6 +10,7 @@ const {
   rejectDraftById,
   listBatches,
   getBatch,
+  retryFailedItems,
   getSummary,
   createBulkApproval,
   getCurrentBulkApproval,
@@ -75,5 +76,8 @@ router.get("/batches", requireStaffAuth, listBatches);
 
 // GET /api/product-imports/batches/:id
 router.get("/batches/:id", requireStaffAuth, getBatch);
+
+// POST /api/product-imports/batches/:id/retry-failed — requeue FAILED items
+router.post("/batches/:id/retry-failed", requireStaffAuth, retryFailedItems);
 
 module.exports = router;
