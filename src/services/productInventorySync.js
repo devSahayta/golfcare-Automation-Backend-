@@ -11,7 +11,12 @@
 // inventoryQuantity=null. Product.totalInventory is the sum over tracked
 // variants, null when none are tracked.
 
+const axios = require("axios");
 const { prisma } = require("../lib/prisma");
+const { env } = require("../config/env");
+const { getValidAccessToken } = require("./shopifyAuth");
+
+const SHOPIFY_API_VERSION = "2024-10";
 
 // Fields for a Variant row from a Shopify REST variant object. The webhooks
 // are on a newer API version than our REST calls; if a payload doesn't
@@ -27,6 +32,50 @@ function variantInventoryFields(v) {
     inventoryTracked: tracked,
     inventoryQuantity: tracked && Number.isFinite(Number(v.inventory_quantity)) ? Number(v.inventory_quantity) : null,
   };
+}
+
+// The webhooks are subscribed on 2026-07, whose products/create|update
+// payloads carry no inventory_quantity / inventory_management. Without
+// this, stock only landed if the inventory_levels/update webhook happened
+// to arrive after the product row existed — and the bulk import sets stock
+// seconds after creating a product, so that race was often lost. When a
+// payload lacks the stock fields, read them from the 2024-10 REST API (which
+// still returns them) and fill them into the payload's variants.
+function payloadLacksStock(variants) {
+  return (variants || []).some((v) => !("inventory_quantity" in v) || !("inventory_management" in v));
+}
+
+async function fillVariantStockFromShopify(shopifyProductId, variants) {
+  if (!payloadLacksStock(variants)) return variants;
+  const url = `https://${env.shopify.shopDomain}/admin/api/${SHOPIFY_API_VERSION}/products/${shopifyProductId}.json`;
+  let data;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      ({ data } = await axios.get(url, {
+        headers: { "X-Shopify-Access-Token": await getValidAccessToken() },
+        params: { fields: "id,variants" },
+        timeout: 10000,
+      }));
+      break;
+    } catch (err) {
+      if (err.response?.status === 429 && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+  const live = new Map((data.product?.variants || []).map((v) => [String(v.id), v]));
+  return variants.map((v) => {
+    const l = live.get(String(v.id));
+    if (!l) return v;
+    return {
+      ...v,
+      inventory_item_id: v.inventory_item_id ?? l.inventory_item_id,
+      inventory_quantity: l.inventory_quantity,
+      inventory_management: l.inventory_management,
+    };
+  });
 }
 
 async function recomputeProductInventory(productId) {
@@ -59,4 +108,4 @@ async function applyInventoryLevel({ inventory_item_id, available }) {
   return { updated: variants.length };
 }
 
-module.exports = { variantInventoryFields, recomputeProductInventory, applyInventoryLevel };
+module.exports = { fillVariantStockFromShopify, variantInventoryFields, recomputeProductInventory, applyInventoryLevel };

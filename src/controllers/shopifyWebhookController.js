@@ -24,6 +24,7 @@
 
 const { prisma } = require("../lib/prisma");
 const {
+  fillVariantStockFromShopify,
   variantInventoryFields,
   recomputeProductInventory,
   applyInventoryLevel,
@@ -177,7 +178,16 @@ async function handleProductUpsert(req, res) {
       },
     });
 
-    for (const v of product.variants || []) {
+    // Webhook payloads (2026-07) carry no stock — fetch it. If that fails,
+    // still save the rest; variantInventoryFields then leaves stock as is.
+    let variants = product.variants || [];
+    try {
+      variants = await fillVariantStockFromShopify(product.id, variants);
+    } catch (err) {
+      console.error(`[shopify webhook] couldn't fetch stock for product ${product.id}:`, err.response?.status || err.message);
+    }
+
+    for (const v of variants) {
       await prisma.variant.upsert({
         where: { shopifyVariantId: String(v.id) },
         create: {
