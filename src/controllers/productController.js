@@ -12,10 +12,10 @@ const { getValidAccessToken } = require("../services/shopifyAuth");
 
 const SHOPIFY_API_VERSION = "2024-10";
 const DAY_MS = 24 * 60 * 60 * 1000;
-// Bulk status changes run in chunks the dashboard sends one after another
-// (each chunk is one request, well inside the serverless time limit).
+// POST /status is for small hand-picked selections (instant, one request).
+// Anything bigger, and every "all matching" change, is a ProductStatusRun
+// done by the scheduler — see productStatusRunController.js.
 const MAX_STATUS_CHUNK = 25;
-const MAX_MATCHING_IDS = 5000;
 
 // Shared by the list and the "every product matching these filters" bulk action.
 //   added=30|60|120          -> added to Shopify within the last N days
@@ -223,22 +223,6 @@ async function getProductShopifyDetail(req, res) {
   }
 }
 
-// GET /api/products/ids?<same filters as the list>  — every matching product id
-// (for "apply to all N matching products"), capped at MAX_MATCHING_IDS.
-async function listMatchingProductIds(req, res) {
-  try {
-    const where = buildProductWhere(req.query);
-    const [rows, total] = await Promise.all([
-      prisma.product.findMany({ where, select: { id: true }, orderBy: { id: "asc" }, take: MAX_MATCHING_IDS }),
-      prisma.product.count({ where }),
-    ]);
-    res.json({ ids: rows.map((r) => r.id), total, capped: total > rows.length });
-  } catch (err) {
-    console.error("listMatchingProductIds error:", err);
-    res.status(500).json({ error: "Failed to list products" });
-  }
-}
-
 // POST /api/products/status  { productIds: [...≤25], status: "draft" | "active" }
 // Sets the status in Shopify first, then locally (the products/update
 // webhook would sync it too, but the dashboard shouldn't wait for it).
@@ -314,4 +298,4 @@ async function setProductsStatus(req, res) {
   }
 }
 
-module.exports = { listProducts, getProductById, getProductShopifyDetail, listMatchingProductIds, setProductsStatus };
+module.exports = { buildProductWhere, listProducts, getProductById, getProductShopifyDetail, setProductsStatus };

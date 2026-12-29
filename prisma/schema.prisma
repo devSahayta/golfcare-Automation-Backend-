@@ -811,6 +811,51 @@ model ProductBulkApproval {
   @@index([status], map: "idx_productbulkapproval_status")
 }
 
+/// One Products-page bulk "set as draft" / "set as active" run. The backend
+/// only creates the row — a snapshot of which products to change, taken when
+/// staff clicked (productStatusRunController.js) — and the scheduler's
+/// jobs/productStatusRunDrain.js does the slow part (status in Shopify, then
+/// locally) one product at a time, writing progress here so the dashboard
+/// shows it after a reload or on another device. processedCount is the
+/// resume cursor into productIds after a scheduler restart. Only one
+/// QUEUED/RUNNING run at a time (enforced by the backend). Reuses
+/// BulkApprovalStatus for its lifecycle (same states).
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model ProductStatusRun {
+  id               String             @id @default(dbgenerated("(gen_random_uuid())::text"))
+  status           BulkApprovalStatus @default(QUEUED)
+  // "draft" | "active"
+  targetStatus     String
+  // "SELECTED" (ticked rows) or "MATCHING" (every product matching filters)
+  scope            String
+  // The Products page filters for a MATCHING run, as sent (for the record)
+  filters          Json?
+  requestedBy      String
+  productIds       String[]           @default([])
+  // Left out of productIds when the run was created: already at the target
+  // status, or (activating) still waiting in the import approval queue.
+  alreadyCount     Int                @default(0)
+  pendingDraftCount Int               @default(0)
+  totalCount       Int                @default(0)
+  processedCount   Int                @default(0)
+  changedCount     Int                @default(0)
+  // Changed by someone else meanwhile, deleted, or became a pending draft.
+  skippedCount     Int                @default(0)
+  failedCount      Int                @default(0)
+  // [{ productId, title, error }]
+  failures         Json               @default("[]")
+  cancelRequested  Boolean            @default(false)
+  lastError        String?
+  heartbeatAt      DateTime?          @db.Timestamptz(6)
+  startedAt        DateTime?          @db.Timestamptz(6)
+  finishedAt       DateTime?          @db.Timestamptz(6)
+  // Staff closed the finished-run summary on the dashboard.
+  dismissedAt      DateTime?          @db.Timestamptz(6)
+  createdAt        DateTime           @default(now()) @db.Timestamptz(6)
+
+  @@index([status], map: "idx_productstatusrun_status")
+}
+
 model SupplierCheck {
   id          String      @id @default(dbgenerated("(gen_random_uuid())::text"))
   supplierId  String
