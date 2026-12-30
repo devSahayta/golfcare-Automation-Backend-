@@ -29,6 +29,7 @@ const {
   recomputeProductInventory,
   applyInventoryLevel,
 } = require("../services/productInventorySync");
+const { deleteLocalProduct } = require("../services/productDeletion");
 const {
   maybeSendMembershipInvite,
 } = require("../services/membershipInviteService");
@@ -269,17 +270,7 @@ async function handleProductDelete(req, res) {
       return;
     }
 
-    await prisma.availabilityLog.deleteMany({
-      where: { AvailabilityState: { productId: product.id } },
-    });
-    await prisma.availabilityState.deleteMany({
-      where: { productId: product.id },
-    });
-    await prisma.supplierProduct.deleteMany({
-      where: { productId: product.id },
-    });
-    await prisma.variant.deleteMany({ where: { productId: product.id } });
-    await prisma.product.delete({ where: { id: product.id } });
+    await deleteLocalProduct(product.id);
 
     await prisma.auditLog.create({
       data: {

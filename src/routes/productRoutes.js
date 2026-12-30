@@ -8,6 +8,8 @@ const {
   getProductById,
   getProductShopifyDetail,
   setProductsStatus,
+  getProductDeleteCheck,
+  deleteProduct,
 } = require("../controllers/productController");
 const {
   createStatusRun,
@@ -56,6 +58,9 @@ router.put("/:id/images/:imageId", requireStaffAuth, updateImage);
 router.delete("/:id/images/:imageId", requireStaffAuth, deleteImage);
 // GET /api/products/:id/shopify — live images, description, stock and cost from Shopify
 router.get("/:id/shopify", requireStaffAuth, getProductShopifyDetail);
+// Delete — Shopify first, then here (warning data from /delete-check first)
+router.get("/:id/delete-check", requireStaffAuth, getProductDeleteCheck);
+router.delete("/:id", requireStaffAuth, deleteProduct);
 router.get("/:id", getProductById);
 
 module.exports = router;

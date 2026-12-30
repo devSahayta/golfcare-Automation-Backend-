@@ -9,6 +9,7 @@ const axios = require("axios");
 const { prisma } = require("../lib/prisma");
 const { env } = require("../config/env");
 const { getValidAccessToken } = require("../services/shopifyAuth");
+const { getDeletionImpact, deleteLocalProduct } = require("../services/productDeletion");
 
 const SHOPIFY_API_VERSION = "2024-10";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -298,4 +299,82 @@ async function setProductsStatus(req, res) {
   }
 }
 
-module.exports = { buildProductWhere, listProducts, getProductById, getProductShopifyDetail, setProductsStatus };
+// GET /api/products/:id/delete-check — what deleting it would take with it,
+// for the dashboard's warning before staff confirm.
+async function getProductDeleteCheck(req, res) {
+  try {
+    const impact = await getDeletionImpact(String(req.params.id));
+    if (!impact) return res.status(404).json({ error: "Product not found" });
+    res.json({ data: impact });
+  } catch (err) {
+    console.error("getProductDeleteCheck error:", err);
+    res.status(500).json({ error: "Couldn't check the product. Try again." });
+  }
+}
+
+// DELETE /api/products/:id  { confirm: "DELETE" }
+// Permanently deletes the product in Shopify, then here (supplier links,
+// availability, variants, offers on them, supplier image submissions). If
+// it was still waiting in the import approval queue, that draft is marked
+// rejected. Nothing local changes unless Shopify's delete succeeded (or the
+// product was already gone from Shopify).
+async function deleteProduct(req, res) {
+  if (req.body?.confirm !== "DELETE") return res.status(400).json({ error: 'Send { confirm: "DELETE" } to delete a product' });
+  const id = String(req.params.id);
+  try {
+    const product = await prisma.product.findUnique({
+      where: { id },
+      select: { id: true, title: true, vendor: true, status: true, shopifyProductId: true },
+    });
+    if (!product) return res.status(404).json({ error: "Product not found" });
+    const impact = await getDeletionImpact(id);
+
+    const client = axios.create({
+      baseURL: `https://${env.shopify.shopDomain}/admin/api/${SHOPIFY_API_VERSION}`,
+      headers: { "X-Shopify-Access-Token": await getValidAccessToken() },
+      timeout: 20000,
+    });
+    let alreadyGone = false;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await client.delete(`/products/${product.shopifyProductId}.json`);
+        break;
+      } catch (err) {
+        if (err.response?.status === 404) { alreadyGone = true; break; }
+        if (err.response?.status === 429 && attempt < 4) { await new Promise((r) => setTimeout(r, 1500 * attempt)); continue; }
+        throw err;
+      }
+    }
+
+    if (impact.pendingImportDraft) {
+      await prisma.productDraft.updateMany({
+        where: { approvalStatus: "PENDING", shopifyDraftProductId: product.shopifyProductId },
+        data: { approvalStatus: "REJECTED", approvedVia: "DASHBOARD", decidedBy: req.staffUser?.email || null, decidedAt: new Date() },
+      });
+    }
+    await deleteLocalProduct(id);
+
+    await prisma.auditLog.create({
+      data: {
+        actorType: "STAFF",
+        actorId: req.staffUser?.id || null,
+        action: "PRODUCT_DELETED",
+        entityType: "Product",
+        entityId: id,
+        beforeState: { ...impact, vendor: product.vendor, shopifyProductId: product.shopifyProductId, alreadyGoneFromShopify: alreadyGone },
+        afterState: { by: req.staffUser?.email || null },
+        source: "dashboard",
+      },
+    }).catch((err) => console.error("product delete audit log failed:", err.message));
+
+    res.json({ data: { deleted: true, alreadyGoneFromShopify: alreadyGone } });
+  } catch (err) {
+    console.error("deleteProduct error:", err.response?.data || err);
+    const errors = err.response?.data?.errors;
+    res.status(err.response ? 400 : 500).json({
+      error: errors ? `Shopify: ${typeof errors === "string" ? errors : JSON.stringify(errors)}`.slice(0, 300) : "Couldn't delete the product. Nothing was changed. Try again.",
+    });
+  }
+}
+
+module.exports = { buildProductWhere, listProducts, getProductById, getProductShopifyDetail, setProductsStatus, getProductDeleteCheck, deleteProduct };
