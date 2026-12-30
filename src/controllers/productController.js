@@ -210,7 +210,7 @@ async function getProductShopifyDetail(req, res) {
       data: {
         status: p.status,
         descriptionHtml: p.body_html || "",
-        images: (p.images || []).sort((a, b) => a.position - b.position).map((i) => ({ src: i.src, alt: i.alt || "", variantIds: (i.variant_ids || []).map(String) })),
+        images: (p.images || []).sort((a, b) => a.position - b.position).map((i) => ({ id: String(i.id), src: i.src, alt: i.alt || "", position: i.position, variantIds: (i.variant_ids || []).map(String) })),
         hasVariants: !(p.variants.length === 1 && p.variants[0].title === "Default Title"),
         variants,
         totalInventory: tracked.length ? tracked.reduce((a, v) => a + (v.inventoryQuantity || 0), 0) : null,

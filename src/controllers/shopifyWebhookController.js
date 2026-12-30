@@ -24,7 +24,7 @@
 
 const { prisma } = require("../lib/prisma");
 const {
-  fillVariantStockFromShopify,
+  fetchCurrentProduct,
   variantInventoryFields,
   recomputeProductInventory,
   applyInventoryLevel,
@@ -129,7 +129,23 @@ function classifyNewProduct(productType) {
 /* ─── products/create, products/update ──────────────────────────────────── */
 
 async function handleProductUpsert(req, res) {
-  const product = req.body;
+  // Save Shopify's current state, not the webhook's snapshot (late / out-of-
+  // order deliveries, and 2026-07 payloads carry no stock) — see
+  // productInventorySync.fetchCurrentProduct. If that read fails, fall back
+  // to the payload; variantInventoryFields then leaves stock as it was.
+  let product = req.body;
+  try {
+    const current = await fetchCurrentProduct(req.body.id);
+    if (!current) {
+      // Deleted in Shopify since this webhook was sent — products/delete
+      // removes (or already removed) the local row; don't bring it back.
+      console.log(`[shopify webhook] product ${req.body.id} no longer in Shopify — skipping upsert`);
+      return res.status(200).send("ok");
+    }
+    product = current;
+  } catch (err) {
+    console.error(`[shopify webhook] couldn't read product ${req.body.id} from Shopify, using the payload:`, err.response?.status || err.message);
+  }
 
   try {
     const { priceMin, priceMax } = computePriceRange(product.variants);
@@ -178,16 +194,7 @@ async function handleProductUpsert(req, res) {
       },
     });
 
-    // Webhook payloads (2026-07) carry no stock — fetch it. If that fails,
-    // still save the rest; variantInventoryFields then leaves stock as is.
-    let variants = product.variants || [];
-    try {
-      variants = await fillVariantStockFromShopify(product.id, variants);
-    } catch (err) {
-      console.error(`[shopify webhook] couldn't fetch stock for product ${product.id}:`, err.response?.status || err.message);
-    }
-
-    for (const v of variants) {
+    for (const v of product.variants || []) {
       await prisma.variant.upsert({
         where: { shopifyVariantId: String(v.id) },
         create: {

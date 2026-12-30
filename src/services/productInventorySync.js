@@ -3,7 +3,7 @@
 // Local copy of Shopify stock, for the Products page (stock column, in /
 // out of stock filter). Shopify stays the source of truth; this is kept in
 // step by:
-//   - products/create|update webhooks  (variant inventory_quantity)
+//   - products/create|update webhooks  (re-read from Shopify, see fetchCurrentProduct)
 //   - inventory_levels/update webhook   (one item's "available" — the store
 //     has a single location, so that IS the item's stock)
 //   - the scheduler's nightly reconciliation (importAllProducts)
@@ -34,30 +34,29 @@ function variantInventoryFields(v) {
   };
 }
 
-// The webhooks are subscribed on 2026-07, whose products/create|update
-// payloads carry no inventory_quantity / inventory_management. Without
-// this, stock only landed if the inventory_levels/update webhook happened
-// to arrive after the product row existed — and the bulk import sets stock
-// seconds after creating a product, so that race was often lost. When a
-// payload lacks the stock fields, read them from the 2024-10 REST API (which
-// still returns them) and fill them into the payload's variants.
-function payloadLacksStock(variants) {
-  return (variants || []).some((v) => !("inventory_quantity" in v) || !("inventory_management" in v));
-}
-
-async function fillVariantStockFromShopify(shopifyProductId, variants) {
-  if (!payloadLacksStock(variants)) return variants;
+// Webhook payloads aren't reliable enough to save as-is:
+//   - the webhooks are subscribed on 2026-07, whose products/create|update
+//     payloads carry no inventory_quantity / inventory_management, so stock
+//     only landed if inventory_levels/update happened to arrive after the
+//     product row existed (the bulk import sets stock seconds after creating
+//     a product, so that race was often lost);
+//   - Shopify can deliver webhooks late and out of order, so an older
+//     snapshot arriving last would overwrite newer images/description (seen
+//     when staff edit a product several times in a row from the dashboard).
+// So the product webhook reads the product's CURRENT state from the 2024-10
+// REST API (which has the stock fields) and saves that. null = the product
+// no longer exists in Shopify.
+async function fetchCurrentProduct(shopifyProductId) {
   const url = `https://${env.shopify.shopDomain}/admin/api/${SHOPIFY_API_VERSION}/products/${shopifyProductId}.json`;
-  let data;
   for (let attempt = 1; ; attempt++) {
     try {
-      ({ data } = await axios.get(url, {
+      const { data } = await axios.get(url, {
         headers: { "X-Shopify-Access-Token": await getValidAccessToken() },
-        params: { fields: "id,variants" },
         timeout: 10000,
-      }));
-      break;
+      });
+      return data.product || null;
     } catch (err) {
+      if (err.response?.status === 404) return null;
       if (err.response?.status === 429 && attempt < 4) {
         await new Promise((r) => setTimeout(r, 1000 * attempt));
         continue;
@@ -65,17 +64,6 @@ async function fillVariantStockFromShopify(shopifyProductId, variants) {
       throw err;
     }
   }
-  const live = new Map((data.product?.variants || []).map((v) => [String(v.id), v]));
-  return variants.map((v) => {
-    const l = live.get(String(v.id));
-    if (!l) return v;
-    return {
-      ...v,
-      inventory_item_id: v.inventory_item_id ?? l.inventory_item_id,
-      inventory_quantity: l.inventory_quantity,
-      inventory_management: l.inventory_management,
-    };
-  });
 }
 
 async function recomputeProductInventory(productId) {
@@ -108,4 +96,4 @@ async function applyInventoryLevel({ inventory_item_id, available }) {
   return { updated: variants.length };
 }
 
-module.exports = { fillVariantStockFromShopify, variantInventoryFields, recomputeProductInventory, applyInventoryLevel };
+module.exports = { fetchCurrentProduct, variantInventoryFields, recomputeProductInventory, applyInventoryLevel };
