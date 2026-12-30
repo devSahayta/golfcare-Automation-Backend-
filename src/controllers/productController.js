@@ -9,7 +9,7 @@ const axios = require("axios");
 const { prisma } = require("../lib/prisma");
 const { env } = require("../config/env");
 const { getValidAccessToken } = require("../services/shopifyAuth");
-const { getDeletionImpact, deleteLocalProduct } = require("../services/productDeletion");
+const { getDeletionImpact, deleteLocalProduct, isShopifyId } = require("../services/productDeletion");
 
 const SHOPIFY_API_VERSION = "2024-10";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -329,13 +329,14 @@ async function deleteProduct(req, res) {
     if (!product) return res.status(404).json({ error: "Product not found" });
     const impact = await getDeletionImpact(id);
 
+    // Leftover test rows (no real Shopify id) were never in Shopify — local only.
+    let alreadyGone = !isShopifyId(product.shopifyProductId);
     const client = axios.create({
       baseURL: `https://${env.shopify.shopDomain}/admin/api/${SHOPIFY_API_VERSION}`,
       headers: { "X-Shopify-Access-Token": await getValidAccessToken() },
       timeout: 20000,
     });
-    let alreadyGone = false;
-    for (let attempt = 1; ; attempt++) {
+    for (let attempt = 1; !alreadyGone; attempt++) {
       try {
         await client.delete(`/products/${product.shopifyProductId}.json`);
         break;

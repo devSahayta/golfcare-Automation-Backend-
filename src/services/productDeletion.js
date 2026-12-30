@@ -15,6 +15,13 @@
 
 const { prisma } = require("../lib/prisma");
 
+// Real Shopify product ids are numeric. Anything else is a row that was
+// never in Shopify (test data inserted straight into the database) — delete
+// it locally only; Shopify would just reject the id.
+function isShopifyId(shopifyProductId) {
+  return /^\d+$/.test(String(shopifyProductId || ""));
+}
+
 // What deleting this product takes with it — for the dashboard's warning.
 async function getDeletionImpact(productId) {
   const product = await prisma.product.findUnique({
@@ -52,6 +59,7 @@ async function getDeletionImpact(productId) {
     imageSubmissionCount: product._count.SupplierImageSubmission,
     offerCount: offers,
     pendingImportDraft: Boolean(pendingDraft),
+    notInShopify: !isShopifyId(product.shopifyProductId),
   };
 }
 
@@ -71,4 +79,4 @@ async function deleteLocalProduct(productId) {
   return true;
 }
 
-module.exports = { getDeletionImpact, deleteLocalProduct };
+module.exports = { getDeletionImpact, deleteLocalProduct, isShopifyId };
